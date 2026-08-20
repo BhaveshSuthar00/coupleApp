@@ -1,0 +1,62 @@
+:root {
+  --bg: #140e16;
+  --panel: #1f1624;
+  --ink: #f6ecf4;
+  --muted: #c4adc0;
+  --accent: #e07aa8;
+  --accent-2: #c45c8a;
+  --line: #3a2c3d;
+  --danger: #f07189;
+  --ok: #7dcea0;
+}
+* { box-sizing: border-box; }
+html, body, #root { margin: 0; min-height: 100%; }
+body {
+  font-family: Georgia, "Times New Roman", serif;
+  background: radial-gradient(1200px 600px at 10% -10%, #3a2036, var(--bg));
+  color: var(--ink);
+}
+a { color: var(--accent); }
+button, input, select, textarea {
+  font: inherit;
+}
+.shell { min-height: 100vh; display: flex; flex-direction: column; }
+.topbar {
+  display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+  border-bottom: 1px solid var(--line); background: rgba(20,14,22,0.9);
+  position: sticky; top: 0; z-index: 20;
+}
+.topbar nav { display: flex; gap: 14px; flex-wrap: wrap; }
+.topbar a { color: var(--muted); text-decoration: none; }
+.topbar a.active, .topbar a:hover { color: var(--ink); }
+.pause {
+  margin-left: auto;
+  background: var(--danger); color: #1a0b10; border: 0; padding: 8px 14px;
+  border-radius: 999px; font-weight: 700; cursor: pointer;
+}
+.page { width: min(920px, calc(100% - 32px)); margin: 24px auto; }
+.card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  padding: 20px; margin-bottom: 16px;
+}
+h1, h2 { font-weight: 500; }
+label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 0.95rem; }
+input, select, textarea {
+  width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: #120c14; color: var(--ink);
+}
+.btn {
+  display: inline-block; margin-top: 12px; margin-right: 8px; padding: 10px 16px;
+  border: 0; border-radius: 10px; background: var(--accent); color: #1a0b12;
+  cursor: pointer; font-weight: 700;
+}
+.btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.tile { padding: 16px; border-radius: 14px; background: #2a1c2e; cursor: pointer; border: 1px solid var(--line); }
+.chat { display: flex; flex-direction: column; height: 60vh; }
+.msgs { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.bubble { max-width: 80%; padding: 10px 12px; border-radius: 12px; background: #2c1f32; }
+.bubble.me { margin-left: auto; background: #4a2742; }
+.err { color: var(--danger); }
+.ok { color: var(--ok); }
+.banner { background: #4a2030; padding: 10px 16px; text-align: center; }
