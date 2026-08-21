@@ -1,23 +1,36 @@
 const crypto = require('crypto');
 const fs = require('fs');
-const path = require('path');
 const env = require('../config/env');
 const { createKms } = require('./kms');
 
 const kms = createKms();
-const storePath = path.resolve(__dirname, '../../.dek-store.json');
+const storePath = env.dekStorePath;
 
-function loadStore() {
-  if (!fs.existsSync(storePath)) {
+function loadDekStore({
+  filePath = storePath,
+  nodeEnv = env.nodeEnv,
+  dekVersion = env.dekVersion,
+  fsApi = fs,
+} = {}) {
+  if (!fsApi.existsSync(filePath)) {
+    if (nodeEnv === 'production') {
+      throw new Error(
+        `DEK store missing at ${filePath}. Restore the volume or set DEK_STORE_PATH; refusing to mint a new key.`
+      );
+    }
     const dek = crypto.randomBytes(32);
     const store = {
-      currentVersion: env.dekVersion,
-      keys: { [String(env.dekVersion)]: kms.wrap(dek) },
+      currentVersion: dekVersion,
+      keys: { [String(dekVersion)]: kms.wrap(dek) },
     };
-    fs.writeFileSync(storePath, JSON.stringify(store, null, 2));
+    fsApi.writeFileSync(filePath, JSON.stringify(store, null, 2));
     return store;
   }
-  return JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  return JSON.parse(fsApi.readFileSync(filePath, 'utf8'));
+}
+
+function loadStore() {
+  return loadDekStore();
 }
 
 function dekFor(version) {
@@ -65,6 +78,18 @@ function decryptChat({ body_ciphertext, body_iv, body_auth_tag, dek_version }) {
   }
 }
 
+function asBuffer(value) {
+  if (value == null) return Buffer.alloc(0);
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (typeof value === 'string') {
+    if (value.startsWith('\\x')) return Buffer.from(value.slice(2), 'hex');
+    return Buffer.from(value, 'binary');
+  }
+  if (value.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+  return Buffer.from(value);
+}
+
 function encryptChatPlaintext(text) {
   const version = env.dekVersion;
   const dek = dekFor(version);
@@ -81,12 +106,13 @@ function encryptChatPlaintext(text) {
 }
 
 function decryptChatFields(row) {
-  const dek = dekFor(row.dek_version);
-  const iv = Buffer.from(row.body_iv).subarray(0, 12);
-  const tag = Buffer.from(row.body_auth_tag);
+  const dek = dekFor(row.dekVersion ?? row.dek_version);
+  const iv = asBuffer(row.bodyIv ?? row.body_iv).subarray(0, 12);
+  const tag = asBuffer(row.bodyAuthTag ?? row.body_auth_tag).subarray(0, 16);
+  const ciphertext = asBuffer(row.bodyCiphertext ?? row.body_ciphertext);
   const decipher = crypto.createDecipheriv('aes-256-gcm', dek, iv);
-  decipher.setAuthTag(tag.length > 16 ? tag.subarray(0, 16) : tag);
-  return Buffer.concat([decipher.update(row.body_ciphertext), decipher.final()]).toString('utf8');
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
 }
 
 function encryptEnvelope(plaintext) {
@@ -121,4 +147,5 @@ module.exports = {
   decryptEnvelope,
   encryptBuffer,
   decryptChat,
+  loadDekStore,
 };

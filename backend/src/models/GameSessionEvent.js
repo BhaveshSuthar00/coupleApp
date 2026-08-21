@@ -24,17 +24,20 @@ GameSessionEvent.beforeCreate((row) => {
   }
 });
 
-GameSessionEvent.afterFind((found) => {
-  const rows = Array.isArray(found) ? found : found ? [found] : [];
-  for (const row of rows) {
-    if (row && row.response_body) {
-      try {
-        row.response_body = decryptEnvelope(row.response_body);
-      } catch {
-        /* leave ciphertext */
-      }
+function decryptResponse(row) {
+  if (row && row.response_body) {
+    try {
+      row.response_body = decryptEnvelope(row.response_body);
+    } catch {
+      /* leave ciphertext */
     }
   }
+}
+
+GameSessionEvent.afterCreate(decryptResponse);
+GameSessionEvent.afterFind((found) => {
+  const rows = Array.isArray(found) ? found : found ? [found] : [];
+  rows.forEach(decryptResponse);
 });
 
 module.exports = GameSessionEvent;

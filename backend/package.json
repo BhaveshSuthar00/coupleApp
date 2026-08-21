@@ -8,7 +8,8 @@
     "start": "node src/server.js",
     "db:migrate": "sequelize-cli db:migrate",
     "db:seed": "sequelize-cli db:seed:all",
-    "db:migrate:undo": "sequelize-cli db:migrate:undo"
+    "db:migrate:undo": "sequelize-cli db:migrate:undo",
+    "test": "node --test src/services/coupleStatus.test.js src/services/boundaryResolve.test.js src/services/crypto.test.js src/services/chat.test.js src/services/unlink.test.js src/services/trust.test.js src/services/avatars.test.js src/middleware/error.test.js src/services/couples.subscription.test.js src/mechanics/sessionEvents.test.js src/config/env.test.js src/services/together.test.js"
   },
   "dependencies": {
     "argon2": "^0.41.1",

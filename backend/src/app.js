@@ -17,12 +17,12 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(
   helmet({
-    hsts: { maxAge: 15552000, includeSubDomains: true },
+    hsts: env.nodeEnv === 'production' ? { maxAge: 15552000, includeSubDomains: true } : false,
   })
 );
 app.use(
   cors({
-    origin: env.frontendOrigin,
+    origin: env.nodeEnv === 'production' ? env.frontendOrigin : true,
     credentials: false,
   })
 );

@@ -1,43 +1,32 @@
 const express = require('express');
-const { ChatMessage, ChatThread, User } = require('../../models');
-const { requireAuth } = require('../../middleware/auth');
+const { User } = require('../../models');
+const { requireAuth, requireVerifiedEmail } = require('../../middleware/auth');
 const { messageLimiter } = require('../../middleware/rateLimits');
 const { asyncHandler } = require('../../middleware/error');
-const { requireCoupleMember, ensureThread, bumpStreak } = require('../../services/couples');
-const { getIo } = require('../../sockets/io');
+const { requirePairedCouple, ensureThread, bumpStreak } = require('../../services/couples');
+const { createChatMessage, presentChatMessage, withReplyPreviews } = require('../../services/chat');
+const { emitChatMessage } = require('../../sockets/chatEmit');
 
 const router = express.Router();
-router.use(requireAuth);
-
-function present(msg) {
-  return {
-    id: msg.id,
-    thread_id: msg.thread_id,
-    sender_id: msg.sender_id,
-    message_type: msg.message_type,
-    body: msg.bodyPlaintext,
-    game_session_event_id: msg.game_session_event_id,
-    read_at: msg.read_at,
-    created_at: msg.created_at,
-  };
-}
+router.use(requireAuth, requireVerifiedEmail);
 
 router.get(
   '/messages',
   asyncHandler(async (req, res) => {
-    const couple = await requireCoupleMember(req.user.id);
+    const couple = await requirePairedCouple(req.user.id);
     const thread = await ensureThread(couple.id);
+    const { ChatMessage } = require('../../models');
     const before = req.query.before;
     const where = { thread_id: thread.id };
     const { Op } = require('sequelize');
     if (before) where.id = { [Op.lt]: before };
     const messages = await ChatMessage.findAll({
       where,
-      order: [['id', 'DESC']],
-      limit: 50,
-      include: [{ model: User, attributes: ['id', 'display_name'] }],
+      order: [['id', 'ASC']],
+      limit: 200,
+      include: [{ model: User, attributes: ['id', 'display_name', 'avatar_key'] }],
     });
-    res.json({ thread_id: thread.id, messages: messages.reverse().map(present) });
+    res.json({ thread_id: thread.id, messages: withReplyPreviews(messages.map(presentChatMessage)) });
   })
 );
 
@@ -45,18 +34,28 @@ router.post(
   '/messages',
   messageLimiter,
   asyncHandler(async (req, res) => {
-    const couple = await requireCoupleMember(req.user.id);
-    const thread = await ensureThread(couple.id);
-    const msg = await ChatMessage.create({
-      thread_id: thread.id,
-      sender_id: req.user.id,
-      message_type: 'text',
-      bodyPlaintext: String(req.body.body || '').slice(0, 4000),
+    console.log('[chat] POST /messages', {
+      userId: req.user?.id,
+      bodyType: typeof req.body?.body,
+      bodyLen: String(req.body?.body ?? '').length,
     });
-    await bumpStreak(couple);
-    const payload = present(msg);
-    const io = getIo();
-    if (io) io.to(`couple:${couple.id}`).emit('chat:message', payload);
+    const couple = await requirePairedCouple(req.user.id);
+    const thread = await ensureThread(couple.id);
+    console.log('[chat] thread ready', { coupleId: couple.id, threadId: thread.id, status: couple.status });
+    const msg = await createChatMessage({
+      threadId: thread.id,
+      senderId: req.user.id,
+      body: req.body.body,
+      replyToId: req.body.reply_to_id,
+    });
+    try {
+      await bumpStreak(couple);
+    } catch (e) {
+      console.error('[chat] bumpStreak failed', e.message);
+    }
+    const payload = msg.presented || presentChatMessage(msg);
+    console.log('[chat] POST ok', { id: payload.id, threadId: payload.thread_id });
+    await emitChatMessage(couple.id, req.user.id, payload);
     res.status(201).json({ message: payload });
   })
 );

@@ -1,12 +1,31 @@
 const express = require('express');
-const crypto = require('crypto');
-const { CoupleSubscription, Tier } = require('../../models');
+const { Couple, CoupleSubscription, Tier } = require('../../models');
 const { requireAuth } = require('../../middleware/auth');
 const { asyncHandler } = require('../../middleware/error');
-const { requireCoupleMember, unlockPaidTiers } = require('../../services/couples');
+const {
+  requireCoupleMember,
+  applySubscriptionState,
+  statusFromBillingEvent,
+} = require('../../services/couples');
 const env = require('../../config/env');
 
 const router = express.Router();
+
+function ccbillConfigured() {
+  return Boolean(env.ccbill.account && env.ccbill.flexformId);
+}
+
+async function activateLocalHeat(coupleId, planSlug) {
+  const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  return applySubscriptionState({
+    coupleId,
+    planSlug: planSlug || 'heat_monthly',
+    status: 'trialing',
+    provider: 'local_sim',
+    providerRef: `sim-${coupleId}`,
+    periodEnd,
+  });
+}
 
 router.post(
   '/checkout',
@@ -14,12 +33,25 @@ router.post(
   asyncHandler(async (req, res) => {
     const couple = await requireCoupleMember(req.user.id);
     const plan = req.body.plan_slug || 'heat_monthly';
-    const flex = env.ccbill.flexformId || 'demo-flexform';
+    if (!ccbillConfigured()) {
+      if (env.nodeEnv === 'production') {
+        return res.status(503).json({ error: 'billing_not_configured', code: 'billing_not_configured' });
+      }
+      const sub = await activateLocalHeat(couple.id, plan);
+      return res.json({
+        simulated: true,
+        url: null,
+        provider: 'local_sim',
+        plan_slug: plan,
+        subscription: sub,
+      });
+    }
+    const flex = env.ccbill.flexformId;
     const ref = `c${couple.id}-${Date.now()}`;
     const url = `${env.ccbill.checkoutBase}/${flex}?clientAccnum=${encodeURIComponent(
-      env.ccbill.account || '000000'
+      env.ccbill.account
     )}&couple_id=${couple.id}&plan=${encodeURIComponent(plan)}&ref=${ref}`;
-    res.json({ url, provider: 'ccbill', plan_slug: plan, provider_ref: ref });
+    res.json({ url, provider: 'ccbill', plan_slug: plan, provider_ref: ref, simulated: false });
   })
 );
 
@@ -41,28 +73,33 @@ router.post(
   express.urlencoded({ extended: true }),
   asyncHandler(async (req, res) => {
     const secret = req.headers['x-ccbill-secret'] || req.body.secret;
-    if (secret !== env.ccbill.webhookSecret) {
+    const expected = env.ccbill.webhookSecret;
+    if (!expected || expected === env.INSECURE_DEFAULTS.webhookSecret) {
+      if (env.nodeEnv === 'production') {
+        return res.status(503).json({ error: 'webhook_not_configured' });
+      }
+    }
+    if (secret !== expected) {
       return res.status(401).json({ error: 'unauthorized' });
     }
     const coupleId = Number(req.body.couple_id);
-    const event = req.body.event || 'NewSaleSuccess';
-    const provider_ref = req.body.subscriptionId || req.body.ref || crypto.randomUUID();
-    const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    let status = 'active';
-    if (event === 'Cancellation') status = 'canceled';
-    if (event === 'RenewalFailure' || event === 'Expiration') status = 'past_due';
-    if (event === 'Trial') status = 'trialing';
-    await CoupleSubscription.create({
-      couple_id: coupleId,
-      plan_slug: req.body.plan_slug || 'heat_monthly',
-      status,
-      current_period_end: periodEnd,
-      provider: 'ccbill',
-      provider_ref,
-    });
-    if (status === 'active' || status === 'trialing') {
-      await unlockPaidTiers(coupleId, 'subscription');
+    if (!Number.isFinite(coupleId) || coupleId < 1) {
+      return res.status(400).json({ error: 'invalid_couple' });
     }
+    const couple = await Couple.findByPk(coupleId);
+    if (!couple) return res.status(404).json({ error: 'not_found' });
+    const event = req.body.event || 'NewSaleSuccess';
+    const provider_ref = req.body.subscriptionId || req.body.ref || `ccbill-${coupleId}`;
+    const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    const status = statusFromBillingEvent(event);
+    await applySubscriptionState({
+      coupleId,
+      planSlug: req.body.plan_slug || 'heat_monthly',
+      status,
+      provider: 'ccbill',
+      providerRef: provider_ref,
+      periodEnd,
+    });
     res.json({ ok: true });
   })
 );

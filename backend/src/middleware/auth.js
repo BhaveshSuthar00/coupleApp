@@ -20,6 +20,13 @@ async function requireAuth(req, res, next) {
   }
 }
 
+function requireVerifiedEmail(req, res, next) {
+  if (!req.user?.email_verified_at) {
+    return res.status(403).json({ ok: false, error: 'email_unverified', code: 'email_unverified' });
+  }
+  next();
+}
+
 function optionalAuth(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -27,4 +34,4 @@ function optionalAuth(req, res, next) {
   requireAuth(req, res, next);
 }
 
-module.exports = { requireAuth, optionalAuth };
+module.exports = { requireAuth, optionalAuth, requireVerifiedEmail };

@@ -9,6 +9,7 @@ const User = sequelize.define(
     email: { type: DataTypes.STRING(255), allowNull: false, unique: true },
     password_hash: { type: DataTypes.STRING(255), allowNull: false },
     display_name: { type: DataTypes.STRING(100), allowNull: false },
+    avatar_key: { type: DataTypes.STRING(40), allowNull: true },
     date_of_birth: { type: DataTypes.DATEONLY, allowNull: false },
     age_verified_at: { type: DataTypes.DATE, allowNull: true },
     age_verification_method: { type: DataTypes.STRING(50), allowNull: true },

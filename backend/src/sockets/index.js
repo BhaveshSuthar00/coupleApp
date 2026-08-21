@@ -1,20 +1,10 @@
 const { verifyAccessToken } = require('../services/tokens');
-const { User, CoupleMember } = require('../models');
-const { ChatMessage } = require('../models');
-const { requireCoupleMember, ensureThread, bumpStreak } = require('../services/couples');
+const { User, CoupleMember, Couple } = require('../models');
+const { requirePairedCouple, ensureThread, bumpStreak } = require('../services/couples');
+const { createChatMessage, presentChatMessage } = require('../services/chat');
 const { setIo } = require('./io');
-
-function present(msg) {
-  return {
-    id: msg.id,
-    thread_id: msg.thread_id,
-    sender_id: msg.sender_id,
-    message_type: msg.message_type,
-    body: msg.bodyPlaintext,
-    created_at: msg.created_at,
-    read_at: msg.read_at,
-  };
-}
+const { emitChatMessage, setChatOpen, markIncomingRead } = require('./chatEmit');
+const { clientError } = require('../middleware/error');
 
 function attachSockets(io) {
   setIo(io);
@@ -35,43 +25,73 @@ function attachSockets(io) {
   });
 
   io.on('connection', async (socket) => {
-    const memberships = await CoupleMember.findAll({ where: { user_id: socket.user.id } });
+    const memberships = await CoupleMember.findAll({
+      where: { user_id: socket.user.id },
+      include: [Couple],
+    });
+    socket.join(`user:${socket.user.id}`);
+    setChatOpen(socket, false);
     for (const m of memberships) {
-      socket.join(`couple:${m.couple_id}`);
+      if (m.Couple && m.Couple.status !== 'unlinked') {
+        socket.join(`couple:${m.couple_id}`);
+      }
     }
 
     socket.on('chat:send', async (data, cb) => {
       try {
-        const couple = await requireCoupleMember(socket.user.id);
+        if (!socket.user.email_verified_at) {
+          if (cb) cb({ ok: false, error: 'email_unverified' });
+          return;
+        }
+        console.log('[chat] socket send', { userId: socket.user.id, bodyLen: String(data?.body ?? '').length });
+        const couple = await requirePairedCouple(socket.user.id);
         const thread = await ensureThread(couple.id);
-        const msg = await ChatMessage.create({
-          thread_id: thread.id,
-          sender_id: socket.user.id,
-          message_type: 'text',
-          bodyPlaintext: String(data?.body || '').slice(0, 4000),
+        const msg = await createChatMessage({
+          threadId: thread.id,
+          senderId: socket.user.id,
+          body: data?.body,
+          replyToId: data?.reply_to_id,
         });
-        await bumpStreak(couple);
-        const payload = present(msg);
-        io.to(`couple:${couple.id}`).emit('chat:message', payload);
+        try {
+          await bumpStreak(couple);
+        } catch (e) {
+          console.error('[chat] bumpStreak failed', e.message);
+        }
+        const payload = msg.presented || presentChatMessage(msg);
+        await emitChatMessage(couple.id, socket.user.id, payload);
         if (cb) cb({ ok: true, message: payload });
       } catch (e) {
-        if (cb) cb({ ok: false, error: e.message });
+        if (cb) cb({ ok: false, error: clientError(e).error });
       }
     });
 
+    socket.on('chat:open', async () => {
+      setChatOpen(socket, true);
+      const m = memberships.find((row) => row.Couple && row.Couple.status !== 'unlinked');
+      if (m) {
+        try {
+          await markIncomingRead(m.couple_id, socket.user.id);
+        } catch (e) {
+          console.error('[chat] markIncomingRead failed', e.message);
+        }
+      }
+    });
+    socket.on('chat:close', () => setChatOpen(socket, false));
+
     socket.on('chat:typing', async () => {
-      const m = memberships[0];
+      const m = memberships.find((row) => row.Couple && row.Couple.status !== 'unlinked');
       if (m) socket.to(`couple:${m.couple_id}`).emit('chat:typing', { user_id: socket.user.id });
     });
 
-    socket.on('chat:read', async (data) => {
-      if (!data?.id) return;
-      const msg = await ChatMessage.findByPk(data.id);
-      if (msg && String(msg.sender_id) !== String(socket.user.id)) {
-        msg.read_at = new Date();
-        await msg.save();
-        const m = memberships[0];
-        if (m) io.to(`couple:${m.couple_id}`).emit('chat:read', { id: msg.id, read_at: msg.read_at });
+    socket.on('chat:read', async () => {
+      if (!socket.data?.chatOpen) return;
+      const m = memberships.find((row) => row.Couple && row.Couple.status !== 'unlinked');
+      if (m) {
+        try {
+          await markIncomingRead(m.couple_id, socket.user.id);
+        } catch (e) {
+          console.error('[chat] markIncomingRead failed', e.message);
+        }
       }
     });
   });

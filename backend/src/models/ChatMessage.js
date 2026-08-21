@@ -18,28 +18,41 @@ const ChatMessage = sequelize.define(
     body_auth_tag: { type: DataTypes.BLOB, allowNull: false },
     dek_version: { type: DataTypes.SMALLINT.UNSIGNED, allowNull: false },
     game_session_event_id: { type: DataTypes.BIGINT.UNSIGNED, allowNull: true },
+    reply_to_id: { type: DataTypes.BIGINT.UNSIGNED, allowNull: true },
     read_at: { type: DataTypes.DATE, allowNull: true },
-    bodyPlaintext: { type: DataTypes.VIRTUAL },
+    body_plaintext: { type: DataTypes.VIRTUAL },
   },
-  { tableName: 'chat_messages', updatedAt: false }
+  { tableName: 'chat_messages', updatedAt: false, underscored: false }
 );
 
-ChatMessage.beforeCreate((row) => {
-  if (row.bodyPlaintext != null) {
-    const enc = encryptChatPlaintext(row.bodyPlaintext);
-    row.body_ciphertext = enc.body_ciphertext;
-    row.body_iv = enc.body_iv;
-    row.body_auth_tag = enc.body_auth_tag;
-    row.dek_version = enc.dek_version;
-  }
+ChatMessage.beforeValidate((row) => {
+  const hasCipher =
+    row.getDataValue('body_ciphertext') != null &&
+    row.getDataValue('body_iv') != null &&
+    row.getDataValue('body_auth_tag') != null &&
+    row.getDataValue('dek_version') != null;
+  console.log('[chat] beforeValidate', {
+    hasCipher,
+    keys: Object.keys(row.dataValues),
+    ctLen: row.getDataValue('body_ciphertext')?.length,
+    dek: row.getDataValue('dek_version'),
+  });
+  if (hasCipher) return;
+  const plain = row.getDataValue('body_plaintext');
+  if (plain == null || plain === '') return;
+  const enc = encryptChatPlaintext(String(plain));
+  row.setDataValue('body_ciphertext', enc.body_ciphertext);
+  row.setDataValue('body_iv', enc.body_iv);
+  row.setDataValue('body_auth_tag', enc.body_auth_tag);
+  row.setDataValue('dek_version', enc.dek_version);
 });
 
 function decryptRow(row) {
   if (!row) return;
   try {
-    row.bodyPlaintext = decryptChatFields(row);
+    row.setDataValue('body_plaintext', decryptChatFields(row));
   } catch {
-    row.bodyPlaintext = null;
+    row.setDataValue('body_plaintext', null);
   }
 }
 
@@ -47,7 +60,5 @@ ChatMessage.afterFind((found) => {
   const rows = Array.isArray(found) ? found : found ? [found] : [];
   rows.forEach(decryptRow);
 });
-
-ChatMessage.afterCreate(decryptRow);
 
 module.exports = ChatMessage;

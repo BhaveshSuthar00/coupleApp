@@ -7,9 +7,10 @@ const GameSession = sequelize.define(
     id: { type: DataTypes.BIGINT.UNSIGNED, autoIncrement: true, primaryKey: true },
     couple_id: { type: DataTypes.BIGINT.UNSIGNED, allowNull: false },
     game_type_id: { type: DataTypes.BIGINT.UNSIGNED, allowNull: false },
+    host_user_id: { type: DataTypes.BIGINT.UNSIGNED, allowNull: true },
     mode: { type: DataTypes.ENUM('sync', 'async'), allowNull: false, defaultValue: 'async' },
     status: {
-      type: DataTypes.ENUM('active', 'paused', 'completed', 'abandoned'),
+      type: DataTypes.ENUM('pending', 'active', 'paused', 'completed', 'abandoned'),
       allowNull: false,
       defaultValue: 'active',
     },

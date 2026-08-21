@@ -205,11 +205,13 @@ CREATE TABLE chat_messages (
     body_auth_tag       VARBINARY(16) NOT NULL,
     dek_version         SMALLINT UNSIGNED NOT NULL,
     game_session_event_id BIGINT UNSIGNED NULL,
+    reply_to_id         BIGINT UNSIGNED NULL,
     read_at             DATETIME NULL,
     created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (thread_id) REFERENCES chat_threads(id) ON DELETE CASCADE,
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (game_session_event_id) REFERENCES game_session_events(id) ON DELETE SET NULL,
+    FOREIGN KEY (reply_to_id) REFERENCES chat_messages(id) ON DELETE SET NULL,
     INDEX idx_messages_thread_created (thread_id, created_at)
 ) ENGINE=InnoDB;
 

@@ -21,6 +21,17 @@ async function requireCoupleMember(userId) {
   return couple;
 }
 
+async function requirePairedCouple(userId) {
+  const couple = await requireCoupleMember(userId);
+  if (couple.status !== 'active' && couple.status !== 'paused') {
+    const err = new Error('couple_not_active');
+    err.status = 403;
+    err.code = 'couple_not_active';
+    throw err;
+  }
+  return couple;
+}
+
 async function bumpStreak(couple) {
   const now = new Date();
   const last = couple.last_active_at ? new Date(couple.last_active_at) : null;
@@ -39,13 +50,71 @@ async function bumpStreak(couple) {
   await couple.save();
 }
 
-async function hasActiveSubscription(coupleId) {
+function isPaidEntitlement(sub, now = new Date()) {
+  if (!sub) return false;
+  if (sub.status !== 'active' && sub.status !== 'trialing') return false;
+  return new Date(sub.current_period_end) > new Date(now);
+}
+
+async function hasActiveSubscription(coupleId, now = new Date()) {
   const sub = await CoupleSubscription.findOne({
-    where: { couple_id: coupleId, status: ['active', 'trialing'] },
+    where: { couple_id: coupleId },
     order: [['id', 'DESC']],
   });
-  if (!sub) return false;
-  return new Date(sub.current_period_end) > new Date();
+  return isPaidEntitlement(sub, now);
+}
+
+function statusFromBillingEvent(event) {
+  if (event === 'Cancellation') return 'canceled';
+  if (event === 'RenewalFailure' || event === 'Expiration') return 'past_due';
+  if (event === 'Trial') return 'trialing';
+  return 'active';
+}
+
+async function applySubscriptionState({
+  coupleId,
+  planSlug,
+  status,
+  provider,
+  providerRef,
+  periodEnd,
+}) {
+  let sub = null;
+  if (providerRef) {
+    sub = await CoupleSubscription.findOne({
+      where: { couple_id: coupleId, provider_ref: providerRef },
+    });
+  }
+  if (!sub) {
+    sub = await CoupleSubscription.findOne({
+      where: { couple_id: coupleId },
+      order: [['id', 'DESC']],
+    });
+  }
+  const fields = {
+    couple_id: coupleId,
+    plan_slug: planSlug || sub?.plan_slug || 'heat_monthly',
+    status,
+    current_period_end: periodEnd,
+    provider,
+    provider_ref: providerRef || sub?.provider_ref || null,
+  };
+  if (sub) {
+    sub.plan_slug = fields.plan_slug;
+    sub.status = fields.status;
+    sub.current_period_end = fields.current_period_end;
+    sub.provider = fields.provider;
+    sub.provider_ref = fields.provider_ref;
+    await sub.save();
+  } else {
+    sub = await CoupleSubscription.create(fields);
+  }
+  if (isPaidEntitlement(sub)) {
+    await unlockPaidTiers(coupleId, 'subscription');
+  } else {
+    await revokePaidTiers(coupleId);
+  }
+  return sub;
 }
 
 async function unlockFreeTiers(coupleId) {
@@ -86,6 +155,27 @@ async function unlockPaidTiers(coupleId, via = 'subscription') {
   }
 }
 
+async function revokePaidTiers(coupleId) {
+  const paid = await Tier.findAll({ where: { requires_subscription: true } });
+  const paidIds = paid.map((t) => t.id);
+  if (paidIds.length) {
+    await CoupleTierUnlock.destroy({ where: { couple_id: coupleId, tier_id: paidIds } });
+  }
+  const couple = await Couple.findByPk(coupleId);
+  if (!couple) return;
+  const remaining = await CoupleTierUnlock.findAll({
+    where: { couple_id: coupleId },
+    include: [Tier],
+  });
+  const best = remaining.reduce((acc, row) => {
+    const level = row.Tier?.level || 0;
+    if (!acc || level > (acc.Tier?.level || 0)) return row;
+    return acc;
+  }, null);
+  couple.current_tier_id = best?.tier_id || null;
+  await couple.save();
+}
+
 async function ensureThread(coupleId) {
   const [thread] = await ChatThread.findOrCreate({ where: { couple_id: coupleId } });
   return thread;
@@ -94,9 +184,14 @@ async function ensureThread(coupleId) {
 module.exports = {
   getActiveCoupleForUser,
   requireCoupleMember,
+  requirePairedCouple,
   bumpStreak,
+  isPaidEntitlement,
   hasActiveSubscription,
+  statusFromBillingEvent,
+  applySubscriptionState,
   unlockFreeTiers,
   unlockPaidTiers,
+  revokePaidTiers,
   ensureThread,
 };

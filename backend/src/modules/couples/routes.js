@@ -5,7 +5,22 @@ const { requireAuth } = require('../../middleware/auth');
 const { redeemLimiter } = require('../../middleware/rateLimits');
 const { asyncHandler } = require('../../middleware/error');
 const { unlockFreeTiers, ensureThread, getActiveCoupleForUser } = require('../../services/couples');
+const { describeUnlink, unlinkConfirmDecision } = require('../../services/unlink');
+const { describeTogether, normalizeBondType, parseDateOnly, daysTogether } = require('../../services/together');
+const { getIo } = require('../../sockets/io');
 const env = require('../../config/env');
+const { z } = require('zod');
+
+function emitToPartner(coupleId, requesterId, event, payload) {
+  const io = getIo();
+  if (!io) return;
+  CoupleMember.findAll({ where: { couple_id: coupleId } }).then((members) => {
+    for (const m of members) {
+      if (String(m.user_id) === String(requesterId)) continue;
+      io.to(`user:${m.user_id}`).emit(event, payload);
+    }
+  }).catch(() => {});
+}
 
 const router = express.Router();
 router.use(requireAuth);
@@ -17,8 +32,9 @@ function inviteCode() {
 async function serializeCouple(couple, userId) {
   const members = await CoupleMember.findAll({
     where: { couple_id: couple.id },
-    include: [{ model: User, attributes: ['id', 'display_name', 'email'] }],
+    include: [{ model: User, attributes: ['id', 'display_name', 'email', 'avatar_key'] }],
   });
+  const unlink = describeUnlink(couple, userId, env.unlinkCooldownHours);
   return {
     id: couple.id,
     status: couple.status,
@@ -27,12 +43,15 @@ async function serializeCouple(couple, userId) {
     current_tier_id: couple.current_tier_id,
     streak_days: couple.streak_days,
     last_active_at: couple.last_active_at,
+    together: describeTogether(couple),
     unlink_requested_by: couple.unlink_requested_by,
     unlink_requested_at: couple.unlink_requested_at,
+    unlink,
     members: members.map((m) => ({
       user_id: m.user_id,
       accepted_at: m.accepted_at,
       display_name: m.User?.display_name,
+      avatar_key: m.User?.avatar_key || null,
       is_me: String(m.user_id) === String(userId),
     })),
   };
@@ -115,6 +134,43 @@ router.get(
   })
 );
 
+const togetherBody = z.object({
+  bond_type: z.enum(['dating', 'engaged', 'married']).optional(),
+  together_since: z.string().nullable().optional(),
+});
+
+router.put(
+  '/together',
+  asyncHandler(async (req, res) => {
+    const couple = await getActiveCoupleForUser(req.user.id);
+    if (!couple) return res.status(404).json({ error: 'no_couple' });
+    const parsed = togetherBody.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'validation' });
+    if (parsed.data.bond_type) {
+      const bond = normalizeBondType(parsed.data.bond_type);
+      if (!bond) return res.status(400).json({ error: 'invalid_bond_type' });
+      couple.bond_type = bond;
+    }
+    if (parsed.data.together_since !== undefined) {
+      if (parsed.data.together_since === null || parsed.data.together_since === '') {
+        couple.together_since = null;
+      } else {
+        const since = parseDateOnly(parsed.data.together_since);
+        if (!since || daysTogether(since) == null) {
+          return res.status(400).json({ error: 'invalid_together_date' });
+        }
+        couple.together_since = since;
+        if (!couple.bond_type) couple.bond_type = 'dating';
+      }
+    }
+    await couple.save();
+    const payload = await serializeCouple(couple, req.user.id);
+    const io = getIo();
+    if (io) io.to(`couple:${couple.id}`).emit('couple:together-updated', payload.together);
+    res.json({ couple: payload });
+  })
+);
+
 router.post(
   '/unlink/request',
   asyncHandler(async (req, res) => {
@@ -123,6 +179,11 @@ router.post(
     couple.unlink_requested_by = req.user.id;
     couple.unlink_requested_at = new Date();
     await couple.save();
+    emitToPartner(couple.id, req.user.id, 'couple:unlink-requested', {
+      couple_id: couple.id,
+      requested_by: req.user.id,
+      requested_by_name: req.user.display_name,
+    });
     res.json(await serializeCouple(couple, req.user.id));
   })
 );
@@ -134,12 +195,18 @@ router.post(
     if (!couple || !couple.unlink_requested_at) {
       return res.status(400).json({ error: 'no_unlink_request' });
     }
-    const hours = (Date.now() - new Date(couple.unlink_requested_at).getTime()) / 36e5;
-    if (hours < env.unlinkCooldownHours && String(couple.unlink_requested_by) === String(req.user.id)) {
-      return res.status(400).json({ error: 'cooldown', hoursLeft: env.unlinkCooldownHours - hours });
+    const decision = unlinkConfirmDecision({
+      requestedBy: couple.unlink_requested_by,
+      requestedAt: couple.unlink_requested_at,
+      actorId: req.user.id,
+      cooldownHours: env.unlinkCooldownHours,
+    });
+    if (!decision.ok) {
+      return res.status(400).json({ error: decision.error, hoursLeft: decision.hoursLeft });
     }
     couple.status = 'unlinked';
     await couple.save();
+    emitToPartner(couple.id, req.user.id, 'couple:unlinked', { couple_id: couple.id });
     res.json(await serializeCouple(couple, req.user.id));
   })
 );

@@ -131,10 +131,17 @@ router.post(
     }
     const user = await User.findByPk(device.user_id);
     if (!user || user.status !== 'active') return res.status(401).json({ error: 'unauthorized' });
-    device.revoked_at = new Date();
+    const refreshTokenNext = generateRefreshToken();
+    device.refresh_token_hash = hashToken(refreshTokenNext);
+    device.last_seen_at = new Date();
     await device.save();
-    const tokens = await issueTokens(user, device.device_label);
-    res.json({ user: publicUser(user), ...tokens });
+    res.json({
+      user: publicUser(user),
+      accessToken: signAccessToken(user),
+      refreshToken: refreshTokenNext,
+      expiresIn: accessExpiresInSeconds(),
+      deviceId: device.id,
+    });
   })
 );
 
@@ -164,12 +171,15 @@ router.post(
   '/2fa/setup',
   requireAuth,
   asyncHandler(async (req, res) => {
+    if (req.user.totp_enabled) {
+      return res.status(400).json({ error: 'totp_already_enabled' });
+    }
     const secret = authenticator.generateSecret();
     req.user.totp_secret = secret;
     await req.user.save();
     const otpauth = authenticator.keyuri(req.user.email, 'Couples', secret);
     const qrDataUrl = await qrcode.toDataURL(otpauth);
-    res.json({ secret, otpauth, qrDataUrl });
+    res.json({ otpauth, qrDataUrl });
   })
 );
 
@@ -208,6 +218,7 @@ function publicUser(user) {
     id: user.id,
     email: user.email,
     display_name: user.display_name,
+    avatar_key: user.avatar_key || null,
     email_verified_at: user.email_verified_at,
     totp_enabled: user.totp_enabled,
     status: user.status,

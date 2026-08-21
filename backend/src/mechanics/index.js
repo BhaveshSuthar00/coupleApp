@@ -1,20 +1,105 @@
 const { pickEligibleContent } = require('../services/contentFilter');
 const { GameSessionEvent, ContentItem } = require('../models');
+const { formatChatPrompt } = require('../services/gameKind');
 
-async function usedIds(sessionId) {
-  const events = await GameSessionEvent.findAll({
-    where: { session_id: sessionId, event_type: ['served', 'skipped'] },
-  });
-  return events.map((e) => e.content_item_id).filter(Boolean);
+const sessionServeQueue = new Map();
+
+function queueBySession(sessionId, task) {
+  const key = String(sessionId);
+  const run = Promise.resolve(sessionServeQueue.get(key)).then(task, task);
+  sessionServeQueue.set(
+    key,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return run;
 }
 
-async function servePrompt(ctx) {
-  const excludeIds = await usedIds(ctx.session.id);
-  const picked = await pickEligibleContent({
+function consumeExcludeIds(events, { recycleSkipped = false } = {}) {
+  const responded = new Set();
+  const skipped = new Set();
+  for (const e of events || []) {
+    if (e.content_item_id == null || e.content_item_id === '') continue;
+    if (e.event_type === 'responded') responded.add(e.content_item_id);
+    if (e.event_type === 'skipped') skipped.add(e.content_item_id);
+  }
+  const ids = [...responded];
+  if (!recycleSkipped) {
+    for (const id of skipped) ids.push(id);
+  }
+  return ids;
+}
+
+async function usedEventIds(sessionId) {
+  return GameSessionEvent.findAll({
+    where: { session_id: sessionId, event_type: ['responded', 'skipped'] },
+  });
+}
+
+async function unansweredServed(ctx) {
+  const lastServed = await GameSessionEvent.findOne({
+    where: { session_id: ctx.session.id, event_type: 'served' },
+    order: [['id', 'DESC']],
+  });
+  if (!lastServed?.content_item_id) return null;
+  const acted = await GameSessionEvent.findOne({
+    where: {
+      session_id: ctx.session.id,
+      content_item_id: lastServed.content_item_id,
+      acted_by: ctx.user.id,
+      event_type: ['responded', 'skipped'],
+    },
+  });
+  if (acted) return null;
+  const item = await ContentItem.findByPk(lastServed.content_item_id);
+  if (!item) return null;
+  return { lastServed, item };
+}
+
+async function servePromptUnlocked(ctx) {
+  if (ctx.session.status === 'completed') return { done: true, item: null, reused: true };
+  const existing = await unansweredServed(ctx);
+  if (existing) {
+    const existingKind = /^\s*truth\b/i.test(existing.item.body || '')
+      ? 'truth'
+      : /^\s*dare\b/i.test(existing.item.body || '')
+        ? 'dare'
+        : null;
+    const mismatch = ctx.variant && existingKind && existingKind !== ctx.variant;
+    if (!mismatch) {
+      return {
+        done: false,
+        item: serializeItem(existing.item, false),
+        eventId: existing.lastServed.id,
+        waitingFor: null,
+        reused: true,
+        variant: ctx.variant || existingKind,
+      };
+    }
+    await GameSessionEvent.create({
+      session_id: ctx.session.id,
+      content_item_id: existing.item.id,
+      acted_by: ctx.user.id,
+      event_type: 'skipped',
+    });
+  }
+  const events = await usedEventIds(ctx.session.id);
+  let picked = await pickEligibleContent({
     coupleId: ctx.session.couple_id,
     gameTypeId: ctx.session.game_type_id,
-    excludeIds,
+    excludeIds: consumeExcludeIds(events, { recycleSkipped: false }),
+    kind: ctx.variant || null,
   });
+  if (!picked) {
+    picked = await pickEligibleContent({
+      coupleId: ctx.session.couple_id,
+      gameTypeId: ctx.session.game_type_id,
+      excludeIds: consumeExcludeIds(events, { recycleSkipped: true }),
+      kind: ctx.variant || null,
+    });
+  }
   if (!picked) return { done: true, item: null };
   const event = await GameSessionEvent.create({
     session_id: ctx.session.id,
@@ -27,7 +112,12 @@ async function servePrompt(ctx) {
     item: serializeItem(picked.item, picked.soft),
     eventId: event.id,
     waitingFor: null,
+    variant: ctx.variant || null,
   };
+}
+
+function servePrompt(ctx) {
+  return queueBySession(ctx.session.id, () => servePromptUnlocked(ctx));
 }
 
 function serializeItem(item, soft) {
@@ -40,12 +130,41 @@ function serializeItem(item, soft) {
   };
 }
 
+function swipeLabel(value) {
+  if (value === 'have') return 'I have';
+  if (value === 'have_not') return 'Never';
+  return value;
+}
+
+async function deliverGameReplyToChat(ctx, event, plaintext) {
+  const text = String(plaintext ?? event.response_body ?? '').trim();
+  if (!text) return null;
+  const { createChatMessage, presentChatMessage } = require('../services/chat');
+  const { ensureThread } = require('../services/couples');
+  const { emitChatMessage } = require('../sockets/chatEmit');
+  const thread = await ensureThread(ctx.session.couple_id);
+  const item = event.content_item_id ? await ContentItem.findByPk(event.content_item_id) : null;
+  const body = item?.body ? `${item.body}\n\n${text}` : text;
+  const msg = await createChatMessage({
+    threadId: thread.id,
+    senderId: ctx.user.id,
+    body,
+    messageType: 'text',
+    gameSessionEventId: event.id,
+  });
+  const payload = presentChatMessage(msg);
+  await emitChatMessage(ctx.session.couple_id, ctx.user.id, payload);
+  return payload;
+}
+
 const prompt_response = {
   async serve(ctx) {
     return servePrompt(ctx);
   },
-  async onEvent() {
-    return { ok: true };
+  async onEvent(ctx, event, plaintext) {
+    if (event.event_type !== 'responded') return { ok: true };
+    const chat = await deliverGameReplyToChat(ctx, event, plaintext);
+    return { ok: true, deliveredChat: Boolean(chat), chat };
   },
 };
 
@@ -53,8 +172,10 @@ const swipe_tally = {
   async serve(ctx) {
     return servePrompt(ctx);
   },
-  async onEvent() {
-    return { ok: true };
+  async onEvent(ctx, event, plaintext) {
+    if (event.event_type !== 'responded') return { ok: true };
+    const chat = await deliverGameReplyToChat(ctx, event, swipeLabel(plaintext));
+    return { ok: true, deliveredChat: Boolean(chat), chat };
   },
 };
 
@@ -105,24 +226,34 @@ const blind_reveal = {
 
 const scenario_chat = {
   async serve(ctx) {
-    const result = await servePrompt(ctx);
-    if (result.item) {
-      const { ChatMessage } = require('../models');
-      const { ensureThread } = require('../services/couples');
-      const thread = await ensureThread(ctx.session.couple_id);
-      await ChatMessage.create({
-        thread_id: thread.id,
-        sender_id: ctx.user.id,
-        message_type: 'game_prompt',
-        bodyPlaintext: result.item.body,
-        game_session_event_id: result.eventId,
-      });
-      result.injectedChat = true;
-    }
-    return result;
+    return servePrompt(ctx);
   },
-  async onEvent() {
-    return { ok: true };
+  async onEvent(ctx, event) {
+    if (event.event_type !== 'responded') return { ok: true };
+    const item = event.content_item_id ? await ContentItem.findByPk(event.content_item_id) : null;
+    if (!item?.body) return { ok: true };
+    let gameType = ctx.session.GameType;
+    if (!gameType && ctx.session.game_type_id) {
+      const { GameType } = require('../models');
+      gameType = await GameType.findByPk(ctx.session.game_type_id);
+    }
+    const { createChatMessage, presentChatMessage } = require('../services/chat');
+    const { ensureThread } = require('../services/couples');
+    const { emitChatMessage } = require('../sockets/chatEmit');
+    const thread = await ensureThread(ctx.session.couple_id);
+    const msg = await createChatMessage({
+      threadId: thread.id,
+      senderId: ctx.user.id,
+      body: formatChatPrompt({
+        name: gameType?.name,
+        slug: gameType?.slug,
+        body: item.body,
+      }),
+      messageType: 'game_prompt',
+      gameSessionEventId: event.id,
+    });
+    await emitChatMessage(ctx.session.couple_id, ctx.user.id, presentChatMessage(msg));
+    return { ok: true, deliveredChat: true };
   },
 };
 
@@ -187,4 +318,30 @@ function getMechanic(name) {
   return m;
 }
 
-module.exports = { getMechanic, serializeItem };
+const HIDE_UNTIL_REVEAL = new Set(['blind_reveal', 'scored_quiz']);
+
+function eventPayload(event) {
+  if (event && typeof event.toJSON === 'function') return event.toJSON();
+  return { ...event };
+}
+
+function presentSessionEvents(events, { mechanic, viewerId }) {
+  const rows = (events || []).map(eventPayload);
+  if (!HIDE_UNTIL_REVEAL.has(mechanic)) return rows;
+  const respondedByItem = new Map();
+  for (const e of rows) {
+    if (e.event_type !== 'responded' || e.content_item_id == null) continue;
+    const key = String(e.content_item_id);
+    if (!respondedByItem.has(key)) respondedByItem.set(key, []);
+    respondedByItem.get(key).push(e);
+  }
+  return rows.map((e) => {
+    if (e.event_type !== 'responded') return e;
+    const group = respondedByItem.get(String(e.content_item_id)) || [];
+    if (group.length >= 2) return e;
+    if (String(e.acted_by) === String(viewerId)) return e;
+    return { ...e, response_body: null, hidden: true };
+  });
+}
+
+module.exports = { getMechanic, serializeItem, presentSessionEvents, consumeExcludeIds };
